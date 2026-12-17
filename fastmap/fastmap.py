@@ -4,7 +4,8 @@ set of posterior inclusion probabilities (PIPs) per variant, without joint model
 Each cohort contributes one or more SuSiE "single effect" components (alpha columns) per
 genomic region. FastMap greedily merges components across cohorts that colocalise on one
 pairwise similarity score (`PP.H4` from coloc-susie), then reports per ICS PIPs and one
-final PIP per variant from the L strongest resulting components by evidence.
+final PIP per variant from the L strongest resulting components by evidence, skipping any
+component that duplicates one already selected.
 """
 from __future__ import annotations
 
@@ -134,6 +135,10 @@ def merge_lbf(lbf_df: pd.DataFrame) -> pd.Series:
     mean Bayes factor over the variants column *k* did measure. A variant measured by NO 
     component in the set stays NaN, so the support is always the union of what was actually 
     measured.
+
+    The result depends only on the set of columns passed in when each column is an ORIGINAL
+    (single-cohort) component, so the merge loop always calls this on the original components
+    a merged component contains, never on already-merged columns.
     """
     from fastmap.coloc import logsum
 
@@ -165,6 +170,18 @@ def component_f1(lbf: pd.Series) -> float:
     return float(logsum(v) - np.log(len(v)))
 
 
+def _softmax_lbf(lbf: pd.Series) -> pd.Series:
+    """PIPs from a log-BF vector under the uniform prior: ``exp(lbf - logsum(lbf))`` over the
+    measured (non-NaN) entries; NaN entries stay NaN."""
+    from fastmap.coloc import logsum
+
+    measured = lbf.notna()
+    out = pd.Series(np.nan, index=lbf.index, dtype=float)
+    v = lbf[measured].to_numpy(dtype=float)
+    out[measured] = np.exp(v - logsum(v))
+    return out
+
+
 def combine_pips(df: pd.DataFrame) -> pd.DataFrame:
     """Combine two or more columns of per-variant PIPs into one.
 
@@ -188,11 +205,40 @@ def combine_pips(df: pd.DataFrame) -> pd.DataFrame:
     return result.reindex(df.index)
 
 
-def get_components(sorted_priority_score, L=10):
-    """The final selection: the first L keys of `sorted_priority_score`."""
+def weighted_jaccard(a: np.ndarray, b: np.ndarray) -> float:
+    """PIP-weighted Jaccard similarity of two components' PIP vectors:
+    ``sum(min(a, b)) / sum(max(a, b))`` over the region's variants, unmeasured variants counted
+    as 0. 0 when both vectors are all zero."""
+    den = np.maximum(a, b).sum()
+    return float(np.minimum(a, b).sum() / den) if den > 0 else 0.0
+
+
+def get_components(sorted_priority_score, L=10, *, all_cols_df=None, dedup_threshold=None):
+    """The final selection: walk `sorted_priority_score` in order and keep up to `L` components,
+    skipping any whose PIP-weighted Jaccard (`weighted_jaccard`) with an already-kept component
+    exceeds `dedup_threshold`. Every pair is compared, including pairs that share a cohort, so
+    one weak signal captured by several components is not counted more than once.
+
+    ``dedup_threshold=None`` takes the first `L` keys. The comparison needs the components'
+    PIP columns, `all_cols_df`.
+    """
     if not sorted_priority_score:
         raise ValueError("get_components: empty ranking -- no components survived the merge")
-    return list(sorted_priority_score)[:L]
+    order = list(sorted_priority_score)
+    if dedup_threshold is None:
+        return order[:L]
+    if all_cols_df is None:
+        raise ValueError("get_components: dedup_threshold needs all_cols_df (the components' "
+                         "PIP columns) to compare components")
+    kept, vec = [], {}
+    for key in order:
+        if len(kept) == L:
+            break
+        v = vec.setdefault(key, all_cols_df[key].fillna(0.0).to_numpy(dtype=float))
+        if any(weighted_jaccard(v, vec[k]) > dedup_threshold for k in kept):
+            continue
+        kept.append(key)
+    return kept
 
 
 def get_unused_cohorts(used_keys, cohorts, reverse_colname_map):
@@ -258,7 +304,11 @@ def _merge_by_similarity(region_df, reverse_colname_map, *, similarity, top_n,
     all_cols_df = updated_df.copy()
     updated_lbf = None if lbf_df is None else lbf_df.copy()
     all_lbf_df = None if lbf_df is None else lbf_df.copy()
-    
+    # Every component remembers the ORIGINAL components it was built from, and a merged
+    # component is always recomputed from those originals in one step, so it depends only on
+    # the set of originals it contains, not on the order of the merges that produced it.
+    constituents = {col: (col,) for col in region_df.columns}
+
     if all_lbf_df is not None:
         priority_score = {col: component_f1(all_lbf_df[col]) for col in all_cols_df.columns}
     else:
@@ -283,22 +333,30 @@ def _merge_by_similarity(region_df, reverse_colname_map, *, similarity, top_n,
             "share a cohort"
         )
 
-        combined_pips = combine_pips(updated_df.loc[:, [row_key, col_key]].copy())
+        originals = list(constituents[row_key] + constituents[col_key])
+        constituents[new_name] = tuple(originals)
+        if lbf_df is not None:
+            # Merge the ORIGINAL components' log-BFs in one step; the merged PIP is their
+            # posterior under the uniform prior, computed on the log scale.
+            merged = merge_lbf(lbf_df.loc[:, originals])
+            combined = _softmax_lbf(merged)
+        else:
+            combined = combine_pips(region_df.loc[:, originals].copy())["prob_fastmap"]
+
         updated_df.drop([row_key, col_key], axis=1, inplace=True)
         reverse_colname_map[new_name] = (
             f"{reverse_colname_map[row_key]},{reverse_colname_map[col_key]}"
         )
-        updated_df[new_name] = combined_pips["prob_fastmap"]
-        all_cols_df[new_name] = combined_pips["prob_fastmap"]
+        updated_df[new_name] = combined
+        all_cols_df[new_name] = combined
 
         if updated_lbf is not None:
-            merged = merge_lbf(updated_lbf.loc[:, [row_key, col_key]])
             updated_lbf.drop([row_key, col_key], axis=1, inplace=True)
             updated_lbf[new_name] = merged
             all_lbf_df[new_name] = merged
             priority_score[new_name] = component_f1(merged)
         else:
-            signal_size = (combined_pips["prob_fastmap"] > 1 / len(combined_pips)).sum()
+            signal_size = (combined > 1 / len(combined)).sum()
             priority_score[new_name] = 1 / signal_size
 
         sim = score(updated_df, updated_lbf)
@@ -312,21 +370,23 @@ def _merge_by_similarity(region_df, reverse_colname_map, *, similarity, top_n,
 
 
 def _select_components_by_similarity(region_df, reverse_colname_map, *, similarity, top_n,
-                                      similarity_threshold, L,
+                                      similarity_threshold, L, dedup_threshold,
                                       lbf_df=None, coloc_priors=(1e-4, 1e-4, 1e-5),
                                       overlap_min=0.5, trim_by_posterior=True):
-    """Merge, then take the top `L` components by priority score."""
+    """Merge, then select up to `L` components in priority order, skipping near-duplicates
+    (`get_components`)."""
     state = _merge_by_similarity(
         region_df, reverse_colname_map, similarity=similarity, top_n=top_n,
         similarity_threshold=similarity_threshold, lbf_df=lbf_df, coloc_priors=coloc_priors,
         overlap_min=overlap_min, trim_by_posterior=trim_by_posterior)
-    used_keys = get_components(state.sorted_priority_score, L=L)
+    used_keys = get_components(state.sorted_priority_score, L=L, all_cols_df=state.all_cols_df,
+                               dedup_threshold=dedup_threshold)
     return used_keys, state.all_cols_df, state.all_lbf_df
 
 
 def combine_region(region: str, region_df: pd.DataFrame, pips_df: pd.DataFrame, *,
-                   similarity, similarity_threshold, top_n=500, L=10, lbf_df=None,
-                   coloc_priors=(1e-4, 1e-4, 1e-5),
+                   similarity, similarity_threshold, top_n=500, L=10, dedup_threshold=0.5,
+                   lbf_df=None, coloc_priors=(1e-4, 1e-4, 1e-5),
                    overlap_min=0.5, trim_by_posterior=True,
                    lbf_backfill="max_component") -> pd.DataFrame:
     """Run FastMap's combination algorithm for a single genomic region.
@@ -344,6 +404,9 @@ def combine_region(region: str, region_df: pd.DataFrame, pips_df: pd.DataFrame, 
     similarity_threshold : required acceptance threshold.
     top_n, L : `top_n` feeds only `weighted_jaccard_matrix`'s value-based top-N mask; 
         `L` caps the number of final reported components.
+    dedup_threshold : a component is not reported if the PIP-weighted Jaccard of its PIP
+        vector with that of an already-selected component exceeds this value; the next
+        component takes its slot. Default 0.5; ``None`` disables it.
     lbf_df : required for ``similarity="coloc_susie"``; recommended for
         ``"weighted_jaccard"`` too. Per-variant natural-log Bayes factors.
     coloc_priors : ``(p1, p2, p12)`` for coloc-susie, at coloc's defaults.
@@ -367,7 +430,7 @@ def combine_region(region: str, region_df: pd.DataFrame, pips_df: pd.DataFrame, 
     region_df, colname_map, reverse_colname_map, cohorts = prepare_region(region_df)
     used_keys, all_cols_df, all_lbf_df = _select_components_by_similarity(
         region_df, reverse_colname_map, similarity=similarity, top_n=top_n,
-        similarity_threshold=similarity_threshold, L=L,
+        similarity_threshold=similarity_threshold, L=L, dedup_threshold=dedup_threshold,
         lbf_df=None if lbf_df is None else lbf_df.rename(columns=colname_map),
         coloc_priors=coloc_priors,
         overlap_min=overlap_min, trim_by_posterior=trim_by_posterior,

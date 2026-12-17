@@ -5,7 +5,9 @@ is where that point is defined.
 
 For users of the software, the decision knobs -- the PP.H4 similarity `threshold`
 (recommended 0.1), the pair-admissibility `overlap_min` (recommended 0.5) and the component
-budget `L` (recommended 10) -- are defaults, not constants. Override any of them per run with
+budget `L` (recommended 10) -- are defaults, not constants. The final selection also skips a
+component whose PIP-weighted Jaccard with an already-selected one exceeds `dedup_threshold`
+(0.5). Override any of them per run with
 `FastMapSetting.customize()` or run_fastmap.py's --threshold / --overlap-min / --L flags.
 A customized run is tagged as such in its output filenames (e.g. `107_L1`) and
 its manifest.
@@ -44,7 +46,10 @@ class FastMapSetting(NamedTuple):
     coloc_priors: tuple     # (p1, p2, p12); ignored unless algorithm == "coloc_susie"
     trim_by_posterior: bool = True
     lbf_backfill: str = "max_component"   # which component supplies a BACKFILLED variant's lbf
-    
+    #: skip a component whose PIP-weighted Jaccard with an already-selected one exceeds this
+    #: (fastmap.get_components); None = off.
+    dedup_threshold: float = 0.5
+
     #: User overrides applied on top of the base setting. Filled by `customize()`, 
     #: recorded in manifests, and reflected in `file_tag`.
     overrides: tuple = ()
@@ -96,6 +101,7 @@ class FastMapSetting(NamedTuple):
             "overlap_min": self.overlap_min,
             "trim_by_posterior": self.trim_by_posterior,
             "lbf_backfill": self.lbf_backfill,
+            "dedup_threshold": self.dedup_threshold,
         }
 
     def describe(self) -> str:
@@ -108,7 +114,8 @@ class FastMapSetting(NamedTuple):
                 f"threshold={self.threshold} overlap_min={self.overlap_min} L={self.L} "
                 f"coloc_priors={self.coloc_priors} "
                 f"trim_by_posterior={self.trim_by_posterior} "
-                f"lbf_backfill={self.lbf_backfill}" + custom)
+                f"lbf_backfill={self.lbf_backfill} "
+                f"dedup_threshold={self.dedup_threshold}" + custom)
 
 
 PRODUCTION = FastMapSetting(
@@ -119,6 +126,7 @@ PRODUCTION = FastMapSetting(
     L=10,
     coloc_priors=(1e-4, 1e-4, 1e-5),
     lbf_backfill="max_component",
+    dedup_threshold=0.5,
 )
 
 #: Alternative settings on or near the frontier, for overrides and sensitivity runs.
